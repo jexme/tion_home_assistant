@@ -24,8 +24,16 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-# Задержка в секундах для удержания оптимистичного состояния в интерфейсе
-OPTIMISTIC_TIMEOUT = 6.0
+# Сколько секунд держать значение, отправленное из HA, пока облако его не подтвердит.
+# Облако Tion применяет команды с задержкой до 2–3 минут: если вернуть облачное
+# значение раньше, интерфейс «откатывается» на старое состояние.
+PENDING_TIMEOUT = 240.0
+
+# Пауза перед отправкой: несколько вызовов подряд (уставка + режим) уходят одной командой.
+APPLY_DEBOUNCE = 0.5
+
+# Ключи, которые подтверждаются по данным бризера из облака.
+_DEVICE_KEYS = ("is_on", "heater_enabled", "t_set", "speed")
 
 
 async def async_setup_entry(
@@ -96,9 +104,14 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
         # Список доступных режимов HVAC
         self._attr_hvac_modes = [HVACMode.OFF, HVACMode.FAN_ONLY, HVACMode.HEAT]
 
-        # Локальный кэш для оптимистичного состояния (для устранения скачков в UI)
-        self._opt_state: Dict[str, Any] = {}
-        self._opt_timestamp: float = 0.0
+        # Значения, отправленные из HA и еще не подтвержденные облаком: ключ -> (значение, время).
+        # Используются и для отображения, и при сборке следующей команды, но только пока свежие.
+        # Старые значения нельзя подмешивать в новые команды: иначе, например, смена уставки
+        # заново выключает подогрев, включенный из приложения или другой командой.
+        self._pending: Dict[str, tuple] = {}
+        self._dirty: set = set()
+        self._apply_scheduled = False
+        self._apply_lock = asyncio.Lock()
 
     @property
     def name(self) -> str:
@@ -133,14 +146,64 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
         return None
 
 
+    # --- Неподтвержденные значения ---
+
+    def _set_pending(self, **values: Any) -> None:
+        now = time.time()
+        for key, value in values.items():
+            self._pending[key] = (value, now)
+
+    def _pending_value(self, key: str, default: Any = None) -> Any:
+        """Возвращает неподтвержденное значение, если оно еще свежее, иначе default."""
+        item = self._pending.get(key)
+        if item is None:
+            return default
+        value, ts = item
+        if time.time() - ts >= PENDING_TIMEOUT:
+            self._pending.pop(key, None)
+            return default
+        return value
+
+    def _has_pending(self, key: str) -> bool:
+        marker = object()
+        return self._pending_value(key, marker) is not marker
+
+    def _confirm_pending(self) -> None:
+        """Снимает неподтвержденные значения, которые облако уже показывает."""
+        data = self._get_device_data()
+        device_data = data.get("data", {}) if data else {}
+        for key in _DEVICE_KEYS:
+            item = self._pending.get(key)
+            if item is None or key not in device_data:
+                continue
+            cloud = device_data.get(key)
+            try:
+                same = float(cloud) == float(item[0])
+            except (TypeError, ValueError):
+                same = cloud == item[0]
+            if same:
+                self._pending.pop(key, None)
+
+        item = self._pending.get("fan_mode_opt")
+        if item is not None:
+            zone = self._get_zone_data()
+            mode_data = zone.get("mode", {}) if zone else {}
+            current_mode = mode_data.get("current") if isinstance(mode_data, dict) else mode_data
+            if (item[0] == "Auto") == (current_mode == "auto"):
+                self._pending.pop("fan_mode_opt", None)
+
+    def _handle_coordinator_update(self) -> None:
+        """Новые данные из облака: снимаем подтвержденные значения и обновляем состояние."""
+        self._confirm_pending()
+        super()._handle_coordinator_update()
+
     # --- Свойства климатической сущности ---
 
     @property
     def is_on(self) -> bool:
         """Возвращает статус питания (включен или выключен)."""
-        if time.time() - self._opt_timestamp < OPTIMISTIC_TIMEOUT:
-            if "is_on" in self._opt_state:
-                return self._opt_state["is_on"]
+        if self._has_pending("is_on"):
+            return self._pending_value("is_on")
 
         # Если зона в режиме auto, бризер логически включен (управляется MagicAir),
         # даже если сейчас он физически остановился (is_on = False, speed = 0).
@@ -162,9 +225,8 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
         if not self.is_on:
             return HVACMode.OFF
 
-        if time.time() - self._opt_timestamp < OPTIMISTIC_TIMEOUT:
-            if "heater_enabled" in self._opt_state:
-                return HVACMode.HEAT if self._opt_state["heater_enabled"] else HVACMode.FAN_ONLY
+        if self._has_pending("heater_enabled"):
+            return HVACMode.HEAT if self._pending_value("heater_enabled") else HVACMode.FAN_ONLY
 
         data = self._get_device_data()
         if data:
@@ -176,9 +238,8 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
     @property
     def target_temperature(self) -> Optional[float]:
         """Возвращает целевую температуру."""
-        if time.time() - self._opt_timestamp < OPTIMISTIC_TIMEOUT:
-            if "t_set" in self._opt_state:
-                return self._opt_state["t_set"]
+        if self._has_pending("t_set"):
+            return self._pending_value("t_set")
 
         data = self._get_device_data()
         if data:
@@ -196,11 +257,10 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
     @property
     def fan_mode(self) -> Optional[str]:
         """Возвращает текущую скорость вентилятора или Auto."""
-        if time.time() - self._opt_timestamp < OPTIMISTIC_TIMEOUT:
-            if "fan_mode_opt" in self._opt_state:
-                return self._opt_state["fan_mode_opt"]
-            if "speed" in self._opt_state:
-                return str(self._opt_state["speed"])
+        if self._has_pending("fan_mode_opt"):
+            return self._pending_value("fan_mode_opt")
+        if self._has_pending("speed"):
+            return str(self._pending_value("speed"))
 
         # Проверяем, не в авто ли режиме находится зона
         zone = self._get_zone_data()
@@ -249,52 +309,45 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
         _LOGGER.debug("Установка режима HVAC: %s", hvac_mode)
 
         if hvac_mode == HVACMode.OFF:
-            self._opt_state["is_on"] = False
-            self._opt_state["speed"] = 0
-            self._opt_state.pop("fan_mode_opt", None)
+            self._pending.pop("fan_mode_opt", None)
+            self._pending.pop("speed", None)
+            self._set_pending(is_on=False)
+            changed = {"is_on"}
         else:
             was_off = not self.is_on
-            self._opt_state["is_on"] = True
-            
+            self._set_pending(is_on=True, heater_enabled=(hvac_mode == HVACMode.HEAT))
+            changed = {"is_on", "heater_enabled"}
             if was_off:
                 # При включении выставляем режим Auto по умолчанию
-                self._opt_state["fan_mode_opt"] = "Auto"
-                self._opt_state.pop("speed", None)
-            else:
-                # Если уже включен, сохраняем текущую скорость
-                try:
-                    current_speed = int(self.fan_mode)
-                except (ValueError, TypeError):
-                    current_speed = 1
-                self._opt_state["speed"] = current_speed if current_speed > 0 else 1
+                self._pending.pop("speed", None)
+                self._set_pending(fan_mode_opt="Auto")
+                changed.add("fan_mode_opt")
+            # Если бризер уже работает, скорость не трогаем: ее берем из облака.
 
-            self._opt_state["heater_enabled"] = (hvac_mode == HVACMode.HEAT)
-
-        self._opt_timestamp = time.time()
         self.async_write_ha_state()
-
-        # Запуск задачи в фоне
-        self.hass.async_create_task(self._async_apply_changes())
+        self._schedule_apply(changed)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Установка скорости вентилятора."""
         _LOGGER.debug("Установка скорости вентилятора: %s", fan_mode)
-        
-        self._opt_state["fan_mode_opt"] = fan_mode
+
+        changed = {"fan_mode_opt"}
         if fan_mode != "Auto":
             try:
                 speed = int(fan_mode)
             except ValueError:
                 speed = 1
-            self._opt_state["speed"] = speed
-            self._opt_state["is_on"] = (speed > 0)
+            self._set_pending(fan_mode_opt=fan_mode, speed=speed, is_on=(speed > 0))
+            changed |= {"speed", "is_on"}
         else:
-            self._opt_state["is_on"] = True
+            self._pending.pop("speed", None)
+            self._set_pending(fan_mode_opt=fan_mode)
+            if not self.is_on:
+                self._set_pending(is_on=True)
+                changed.add("is_on")
 
-        self._opt_timestamp = time.time()
         self.async_write_ha_state()
-
-        self.hass.async_create_task(self._async_apply_changes())
+        self._schedule_apply(changed)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Установка целевой температуры."""
@@ -302,11 +355,9 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
             return
 
         _LOGGER.debug("Установка целевой температуры: %s", temperature)
-        self._opt_state["t_set"] = int(temperature + 0.5)
-        self._opt_timestamp = time.time()
+        self._set_pending(t_set=int(temperature + 0.5))
         self.async_write_ha_state()
-
-        self.hass.async_create_task(self._async_apply_changes())
+        self._schedule_apply({"t_set"})
 
     async def async_turn_on(self) -> None:
         """Включение бризера."""
@@ -318,23 +369,38 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
 
     # --- Логика отправки изменений ---
 
+    def _schedule_apply(self, changed: set) -> None:
+        """Ставит отправку в очередь; вызовы подряд объединяются в одну команду."""
+        self._dirty |= changed
+        if self._apply_scheduled:
+            return
+        self._apply_scheduled = True
+        self.hass.async_create_task(self._async_apply_changes())
+
     async def _async_apply_changes(self) -> None:
-        """Собирает оптимистичное состояние и отправляет его на Tion Cloud API."""
+        """Собирает команду из облачного состояния и свежих значений из HA и отправляет ее."""
+        await asyncio.sleep(APPLY_DEBOUNCE)
+        async with self._apply_lock:
+            self._apply_scheduled = False
+            changed, self._dirty = self._dirty, set()
+            if not changed:
+                return
+            await self._async_send(changed)
+
+    async def _async_send(self, changed: set) -> None:
         data = self._get_device_data()
         if not data:
             return
 
         device_data = data.get("data", {})
 
-        # Объединяем текущие данные из кэша с нашими оптимистичными переопределениями
-        is_on = self._opt_state.get("is_on", device_data.get("is_on", False))
-        speed = self._opt_state.get("speed", int(device_data.get("speed", 1)))
+        # Берем облачное состояние и переопределяем только свежими значениями из HA
+        is_on = self._pending_value("is_on", device_data.get("is_on", False))
+        speed = int(self._pending_value("speed", device_data.get("speed", 1)) or 0)
         if not is_on:
             speed = 0
+        fan_mode_opt = self._pending_value("fan_mode_opt")
 
-        # Проверяем, что выбрал пользователь (Auto или конкретную скорость)
-        fan_mode_opt = self._opt_state.get("fan_mode_opt")
-        
         zone_data = self._get_zone_data()
         if zone_data:
             zone_mode_data = zone_data.get("mode", {})
@@ -353,7 +419,7 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
                             zone_mode_data["current"] = "manual"
                     except Exception as zone_err:
                         _LOGGER.error("Не удалось переключить зону %s в ручной режим при выключении: %s", self._zone_guid, zone_err)
-            elif fan_mode_opt == "Auto":
+            elif "fan_mode_opt" in changed and fan_mode_opt == "Auto":
                 # Если выбрали Auto, переводим зону в авто
                 _LOGGER.info("Переключаем зону %s в авторежим", self._zone_guid)
                 try:
@@ -362,13 +428,13 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
                         zone_mode_data["current"] = "auto"
                 except Exception as zone_err:
                     _LOGGER.error("Не удалось переключить зону %s в авторежим: %s", self._zone_guid, zone_err)
-                
+
                 # Если менялся только режим вентилятора на Auto, не шлем команду на бризер (им управляет станция)
-                if "is_on" not in self._opt_state and "heater_enabled" not in self._opt_state and "t_set" not in self._opt_state:
+                if changed == {"fan_mode_opt"}:
                     await asyncio.sleep(4.0)
                     await self.coordinator.async_request_refresh()
                     return
-            elif fan_mode_opt in [str(i) for i in range(1, 7)]:
+            elif "fan_mode_opt" in changed and fan_mode_opt in [str(i) for i in range(1, 7)]:
                 # Если выбрана ручная скорость, проверяем, не в авторежиме ли зона
                 if current_mode == "auto":
                     _LOGGER.info("Зона %s находится в авторежиме. Переключаем в ручной...", self._zone_guid)
@@ -379,8 +445,8 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
                     except Exception as zone_err:
                         _LOGGER.error("Не удалось переключить зону %s в ручной режим: %s", self._zone_guid, zone_err)
 
-        heater_enabled = self._opt_state.get("heater_enabled", device_data.get("heater_enabled", False))
-        t_set = self._opt_state.get("t_set", device_data.get("t_set", 20))
+        heater_enabled = self._pending_value("heater_enabled", device_data.get("heater_enabled", False))
+        t_set = self._pending_value("t_set", device_data.get("t_set", 20))
 
         is_4s = "4s" in self._device_type.lower()
         heater_mode = "heat"
@@ -408,8 +474,9 @@ class TionClimateEntity(CoordinatorEntity, ClimateEntity):
             await self._api.async_send_breezer_mode(self._guid, command_data)
         except Exception as err:  # pylint: disable=broad-except
             _LOGGER.error("Не удалось отправить команду на бризер %s: %s", self._guid, err)
-            # В случае ошибки сбрасываем оптимистичный таймер, чтобы вернуть реальное состояние
-            self._opt_timestamp = 0.0
+            # Команда не ушла: показываем реальное состояние из облака
+            for key in changed:
+                self._pending.pop(key, None)
             self.async_write_ha_state()
             return
 
